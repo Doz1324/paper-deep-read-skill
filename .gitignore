@@ -1,0 +1,20 @@
+# Build outputs
+dist/
+
+# Local private files (never commit)
+.paper-reader-profile.md
+*.local.md
+privacy-blocklist.txt
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS & editor junk
+.DS_Store
+__MACOSX/
+._*
+*.swp
+.vscode/
+.idea/

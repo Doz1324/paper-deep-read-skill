@@ -1,0 +1,17 @@
+{
+  "skill_name": "paper-deep-read",
+  "display_name": "科研论文三遍精读与实验拆解助手",
+  "version": "1.0.0",
+  "license": "MIT",
+  "source_dir": "skill/paper-deep-read",
+  "output_zip": "dist/paper-deep-read-1.0.0.zip",
+  "max_zip_bytes": 3145728,
+  "max_dir_depth": 2,
+  "required_files": [
+    "SKILL.md",
+    "references/domain-checklist.md",
+    "templates/profile-template.md",
+    "examples/walkthrough-demo.md"
+  ],
+  "listing_doc": "docs/skillpay-listing.md"
+}
