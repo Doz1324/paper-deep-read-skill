@@ -1,17 +1,287 @@
 import json
-import pathlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+import zipfile
 
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent
+VALIDATOR = ROOT / "tools" / "validate_skill.py"
+BUILDER = ROOT / "tools" / "build_package.py"
+MANIFEST = ROOT / "packaging" / "manifest.json"
+TOKEN = "SECRET_LAB_" + "TOKEN_XYZ"
+TABLE = "| 名称 | 一句话 | 在我的实验里 | 易混淆 | 掌握 |\n| --- | --- | --- | --- | --- |"
 
 
 class TestRepoBootstrap(unittest.TestCase):
     def test_manifest_exists_and_valid_json(self):
-        manifest_path = ROOT / "packaging" / "manifest.json"
-        self.assertTrue(manifest_path.is_file())
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertTrue(MANIFEST.is_file())
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(data["skill_name"], "paper-deep-read")
+
+
+class TestValidateAndBuild(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        self.root = self.temp / "repo"
+        self.manifest = self.root / "packaging" / "manifest.json"
+        self.config = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.config["required_files"] = ["SKILL.md", "references/note.md"]
+        self.manifest.parent.mkdir(parents=True)
+        self.save_manifest()
+        self.source = self.root / self.config["source_dir"]
+        (self.source / "references").mkdir(parents=True)
+        self.note = self.source / "references" / "note.md"
+        self.note.write_text("示例资料\n", encoding="utf-8")
+        self.skill = self.source / "SKILL.md"
+        self.set_skill()
+        self.listing = self.root / self.config["listing_doc"]
+        self.listing.parent.mkdir()
+        self.copy = "## 一、展示文案\n逐单元带读\n## 二、上架前核对清单\n反例：最好、全网首发\n"
+        self.listing.write_text(self.copy, encoding="utf-8")
+        self.words = self.temp / "blocklist.txt"
+        self.words.write_text(f"  # 示例资料\n\n  {TOKEN.lower()}  \n", encoding="utf-8")
+        self.output = self.root / self.config["output_zip"]
+
+    def save_manifest(self):
+        self.manifest.write_text(json.dumps(self.config), encoding="utf-8")
+
+    def set_skill(self, *, name="paper-deep-read", desc="逐单元带读，解释元素。", extra="", body=TABLE):
+        self.skill.write_text(f"---\nname: {name}\ndescription: {desc}\n{extra}---\n{body}\n", encoding="utf-8")
+
+    def cli(self, script, *args, error=None, manifest=None):
+        cmd = [sys.executable, "-B", script, "--manifest", manifest or self.manifest, *args]
+        result = subprocess.run(cmd, cwd=self.temp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8")
+        self.assertEqual(result.returncode, 0 if error is None else 1, result.stdout)
+        self.assertIn("PASS" if error is None else "FAIL", result.stdout)
+        if error is not None:
+            self.assertIn(error, result.stdout)
+        return result.stdout
+
+    def validate(self, target, *args, **kwargs):
+        return self.cli(VALIDATOR, "--target", target, *args, **kwargs)
+
+    def make_zip(self, extra=(), include_skill=True):
+        self.output.parent.mkdir(exist_ok=True)
+        with zipfile.ZipFile(self.output, "w", zipfile.ZIP_DEFLATED) as archive:
+            if include_skill:
+                archive.writestr("paper-deep-read/SKILL.md", self.skill.read_bytes())
+            for name, data in extra:
+                archive.writestr(name, data)
+
+    def test_real_skill_and_listing(self):
+        for target in ("skill", "listing"):
+            with self.subTest(target=target):
+                self.validate(target, "--allow-no-blocklist", manifest=MANIFEST)
+
+    def test_real_build_is_deterministic_and_matches_manifest(self):
+        config = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        source = ROOT / config["source_dir"]
+        output = self.temp / "out" / "package.zip"
+        # The temporary word list also lives under ROOT in a checkout without a Git index.
+        self.words.write_text("", encoding="utf-8")
+        args = ("--output", output, "--blocklist", self.words)
+        self.cli(BUILDER, *args, manifest=MANIFEST)
+        first = output.read_bytes()
+        with zipfile.ZipFile(output) as archive:
+            files = sorted(path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file())
+            self.assertTrue(set(config["required_files"]).issubset(files))
+            self.assertEqual(archive.namelist(), [f"{config['skill_name']}/{name}" for name in files])
+            for name in files:
+                self.assertEqual(archive.read(f"{config['skill_name']}/{name}"), (source / name).read_bytes())
+            self.assertEqual(len({item.date_time for item in archive.infolist()}), 1)
+        self.assertLessEqual(len(first), config["max_zip_bytes"])
+        self.cli(BUILDER, *args, manifest=MANIFEST)
+        self.assertEqual(output.read_bytes(), first)
+        self.validate("all", "--zip", output, "--blocklist", self.words, manifest=MANIFEST)
+
+    def test_build_default_path_and_ignores_source_timestamps(self):
+        self.cli(BUILDER, "--allow-no-blocklist")
+        first = self.output.read_bytes()
+        os.utime(self.note, (946684800, 946684800))
+        self.cli(BUILDER, "--allow-no-blocklist")
+        self.assertEqual(self.output.read_bytes(), first)
+        self.cli(VALIDATOR, "--allow-no-blocklist")
+
+    def test_required_blocklist(self):
+        self.make_zip()
+        for target in ("repo", "zip", "all"):
+            with self.subTest(target=target):
+                self.validate(target, error="--blocklist")
+        self.output.unlink()
+        self.cli(BUILDER, error="--blocklist")
+        self.assertFalse(self.output.exists())
+        self.validate("repo", "--allow-no-blocklist", "--blocklist", self.temp / "missing", error="missing")
+
+    def test_required_files_and_depth(self):
+        deep = self.note.parent / "sub" / "deep.md"
+        deep.parent.mkdir()
+        deep.touch()
+        self.note.unlink()
+        result = self.validate("skill", error="references/sub/deep.md")
+        self.assertIn("缺少包内必需文件 references/note.md", result)
+        self.cli(BUILDER, "--allow-no-blocklist", error="references/sub/deep.md")
+        self.assertFalse(self.output.exists())
+
+    def test_name_and_frontmatter_keys(self):
+        for name in ("UPPER", "double--hyphen", "-leading", "x" * 65, "123"):
+            with self.subTest(name=name):
+                # Give the manifest and directory the same name to isolate the format check.
+                self.source = self.source.rename(self.source.with_name(name))
+                self.skill = self.source / "SKILL.md"
+                self.config.update(skill_name=name, source_dir=f"skill/{name}")
+                self.save_manifest()
+                self.set_skill(name=name)
+                self.validate("skill", error="FAIL")
+        self.config.update(skill_name="paper-deep-read", source_dir="skill/paper-deep-read")
+        self.save_manifest()
+        self.source = self.source.rename(self.source.with_name(self.config["skill_name"]))
+        self.skill = self.source / "SKILL.md"
+        self.set_skill(extra="pricing: custom\n")
+        self.validate("skill", error="未知顶层字段 pricing")
+        self.set_skill(extra="name: paper-deep-read\n")
+        self.validate("skill", error="键重复")
+        self.set_skill()
+        self.source.rename(self.source.with_name("other-dir"))
+        self.config["source_dir"] = "skill/other-dir"
+        self.save_manifest()
+        self.validate("skill", error="目录名")
+
+    def test_metadata_scalars_and_block_styles(self):
+        extra = ("metadata:\n  version: '1'\n  \"display name\": 'it''s #1'\n"
+                 "  example: |\n    line: one\n    # literal line\n"
+                 "  tags: \"a, b\" # comment\nallowed-tools: Read\n")
+        self.set_skill(name='"paper-deep-read"', desc=">-\n  逐单元带读，\n  解释元素。", extra=extra)
+        self.validate("skill")
+        self.set_skill(desc="|\n  元素\n  收费")
+        self.validate("skill", error="收费")
+        self.set_skill(desc=r'"\u6536\u8D39"')
+        self.validate("skill", error="收费")
+        self.set_skill(desc=">-\n  " + "文" * 512 + "\n  " + "文" * 511)
+        self.validate("skill")  # 1024 including the folded space, with the last newline stripped.
+        self.set_skill(desc="|\n  " + "文" * 1024)
+        self.validate("skill", error="1024")
+
+    def test_invalid_metadata(self):
+        for raw in ("text", "[]", "\n  - item", "\n  nested:\n    sub: text",
+                    "\n  nested: [one, two]", "\n  v: 1", "\n  flag: true", "\n  123: value"):
+            with self.subTest(raw=raw):
+                self.set_skill(extra=f"metadata: {raw}\n")
+                self.validate("skill", error="FAIL")
+
+    def test_description_price_marketing_and_valid_scientific_words(self):
+        self.set_skill(desc="逐单元带读，解释元素与单元结构。")
+        self.validate("skill")
+        for term in ("9.9元", "九元", "十 元", "元/次", "元/月", "元/年", "元/周", "元买断", "¥",
+                     "人民币", "美元", "rmb", "Usd", "CNY", "订阅", "支付宝", "微信支付", "SkillPay",
+                     "付费技能", "收费", "第一", "最好", "最强", "最优", "免费", "促销", "全网首发", "9块9"):
+            with self.subTest(term=term):
+                self.set_skill(desc=f"论文带读 {term}")
+                self.validate("skill", error="description 包含禁词")
+
+    def test_required_description_and_length(self):
+        for desc in ("'   '", "文" * 1025, "null"):
+            with self.subTest(desc=desc):
+                self.set_skill(desc=desc)
+                self.validate("skill", error="FAIL")
+        self.skill.write_text("---\nname: paper-deep-read\n---\n" + TABLE, encoding="utf-8")
+        self.validate("skill", error="description")
+
+    def test_relative_links(self):
+        special = self.note.with_name("note (2).md")
+        special.touch()
+        self.set_skill(body=TABLE + '\n[x](references/note.md#part "标题") [y](<./references/note (2).md>)'
+                       '\n[x](references/note%20(2).md) [z](#part) [web](https://example.invalid)'
+                       '\n[email](mailto:unit@example.invalid) `[示例](missing.md)`')
+        self.validate("skill")
+        for target in ("missing.md", "../elsewhere.md", "%2e%2e/elsewhere.md"):
+            with self.subTest(target=target):
+                self.set_skill(body=TABLE + f"\n```md\n[example](ignored.md)\n````\n[x [y [z]]]({target})")
+                self.validate("skill", error=target)
+        self.note.unlink()
+        self.note.symlink_to(self.listing)
+        self.set_skill(body=TABLE + "\n[x](./references/note.md)")
+        self.validate("skill", error="链接超出技能目录")
+
+    def test_system_files_and_scripts(self):
+        for name in (".DS_Store", "._note.md", "__MACOSX", "run.py", "run.sh", "run.JS", "run.ts",
+                     "run.exe", "run.bat"):
+            with self.subTest(name=name):
+                path = self.note.parent / name
+                path.touch()
+                self.validate("skill", error=name)
+                path.unlink()
+
+    def test_table_contract(self):
+        for bad in (TABLE.replace("易混淆 | 掌握", "掌握 | 易混淆"), TABLE.replace("--- |", "-- |", 1)):
+            with self.subTest(bad=bad):
+                self.set_skill(body=bad)
+                self.validate("skill", error="表头或分隔行")
+
+    def test_listing_scans_only_first_section(self):
+        self.validate("listing")
+        for word in ("全网首发", "最强"):
+            with self.subTest(word=word):
+                self.listing.write_text(self.copy.replace("逐单元带读", word), encoding="utf-8")
+                self.validate("listing", error=word)
+        self.listing.write_text("## 二、上架前核对清单", encoding="utf-8")
+        self.validate("listing", error="缺少")
+
+    def test_repo_scan_without_git(self):
+        (self.root / ".git").mkdir()
+        (self.root / ".git" / "ignore.md").write_text(TOKEN, encoding="utf-8")
+        self.output.parent.mkdir()
+        (self.output.parent / "ignore.md").write_text(TOKEN, encoding="utf-8")
+        self.validate("repo", "--blocklist", self.words)
+        (self.root / "notes.md").write_text(f"示例资料\n前缀{TOKEN}后缀\n", encoding="utf-8")
+        self.validate("repo", "--blocklist", self.words, error="notes.md:2")
+        self.cli(BUILDER, "--blocklist", self.words, error="notes.md:2")
+        self.assertFalse(self.output.exists())
+
+    def test_repo_scan_uses_git_index(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        path = self.root / "note space.md"
+        path.write_text("clean\n" + TOKEN, encoding="utf-8")
+        self.validate("repo", "--blocklist", self.words)
+        subprocess.run(["git", "-C", str(self.root), "add", "--", path.name], check=True)
+        self.validate("repo", "--blocklist", self.words, error="note space.md:2")
+
+    def test_zip_reads_decompressed_body(self):
+        name = "paper-deep-read/references/note.md"
+        self.make_zip([(name, f"示例资料\n正常文件名\n正文含有 {TOKEN}。\n")])
+        self.validate("zip", "--allow-no-blocklist")
+        self.validate("zip", "--blocklist", self.words, error=f"{name}:3")
+
+    def test_zip_paths_root_depth_and_junk(self):
+        prefix = "paper-deep-read/"
+        for name in ("/absolute.md", "../note.md", r"C:\note.md", prefix + "../../note.md",
+                     prefix + r"..\note.md", "other/note.md", prefix + "a/b/c.md",
+                     prefix + ".DS_Store", prefix + "__MACOSX/note.md", prefix + "references/._x"):
+            with self.subTest(name=name):
+                self.make_zip([(name, "clean")])
+                self.validate("zip", "--blocklist", self.words, error=repr(name))
+        self.make_zip([(prefix, ""), (prefix + "SKILL.md/", "")], include_skill=False)
+        self.validate("zip", "--blocklist", self.words, error="缺少")
+
+    def test_zip_missing_corrupt_oversized_and_failed_build_cleanup(self):
+        self.validate("zip", "--allow-no-blocklist", error="不存在")
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"broken ZIP")
+        self.validate("zip", "--allow-no-blocklist", error="FAIL zip")
+        self.config["max_zip_bytes"] = 1
+        self.save_manifest()
+        self.cli(BUILDER, "--blocklist", self.words, error="max_zip_bytes")
+        self.assertEqual(self.output.read_bytes(), b"broken ZIP")
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+        self.output.unlink()
+        self.cli(BUILDER, "--blocklist", self.words, error="max_zip_bytes")
+        self.assertEqual(list(self.output.parent.iterdir()), [])
 
 
 if __name__ == "__main__":
