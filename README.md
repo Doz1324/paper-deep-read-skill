@@ -1,5 +1,7 @@
 # paper-deep-read — 科研论文三遍精读与实验拆解助手
 
+> **在线交互演示官网**：[https://doz1324.github.io/paper-deep-read-skill/](https://doz1324.github.io/paper-deep-read-skill/) · **SkillPay 买断商品页（¥19.90）**：[前往 SkillPay](https://skillpay.alipay.com/shelf/product?productId=P0806000216849871&merchantId=2088042780076770) · **创作者公开货架**：[Doz 的科研与效率 Skill 货架](https://skillpay.alipay.com/public/doz-skills)
+
 一个遵循 [Agent Skills](https://agentskills.io) 开放标准的纯 Markdown 技能包，把 **Keshav 三遍法**、**严格抗幻觉事实边界**、**物理与电学双链路原理拆解**、**防遗忘问答锚点与复述纠错**、**跨会话交接卡** 以及 **阶段三虚拟复现与异常排查** 融合成一套即开即用的科研论文领读工作流。
 
 适配 **Antigravity**、**Claude Code**、**Cursor**、**Codex CLI** 等支持 `SKILL.md` 的 AI 编程与研究助手，所有笔记输出均适配 **Notion** 直接粘贴（兼容 Obsidian 与通用 Markdown）。
