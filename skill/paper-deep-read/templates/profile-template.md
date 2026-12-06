@@ -2,7 +2,7 @@
 
 将本模板复制为以下任一路径，按实际情况填写后即可自动生效（无需再在每次对话里粘贴个人背景）：
 
-- **本机全局默认配置（推荐，所有对话生效）**：`~/.config/paper-deep-read/profile.md`
+- **本机全局默认配置（推荐，所有助手和对话通用）**：`~/.agents/profiles/paper-deep-read.md`（备选兼容路径：`~/.config/paper-deep-read/profile.md`）
 - **单项目／单课题组配置（覆盖全局配置）**：当前工作区根目录下的 `.paper-reader-profile.md`
 
 > 注意：如果将项目推送到公开仓库，请确保不要提交包含个人隐私、未公开实验数据或导师姓名的画像文件。

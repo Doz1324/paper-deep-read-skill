@@ -17,23 +17,25 @@
 3. **反遗忘闭环与跨会话续传**
    - 每单元末尾附嵌套列表问答锚点（粘贴到 Notion 可一键转折叠列表）与 50 字内大白话锚点；支持 `复述：……` 不客套纠错并自动产出交接卡，下次开新对话带上交接卡与该论文原文发 `继续` 即可无缝衔接。
 4. **个人背景热插拔，零隐私耦合**
-   - Skill 本体 100% 通用脱敏，支持在对话中直接声明或通过 `~/.config/paper-deep-read/profile.md`（或工作区 `.paper-reader-profile.md`）加载自己的专业方向、实验器材边界与笔记格式，不配也能直接开读。
+   - Skill 本体 100% 通用脱敏，支持在对话中直接声明或通过 `~/.agents/profiles/paper-deep-read.md`（也兼容工作区 `.paper-reader-profile.md` 或 `~/.config/paper-deep-read/profile.md`）加载自己的专业方向、实验器材边界与笔记格式，不配也能直接开读。
 
 ---
 
 ## 安装方式
 
-### 1. Antigravity（全局生效，推荐）
-将 `skill/paper-deep-read` 复制或软链接到全局技能目录：
+### 1. 跨助手统一总仓（Antigravity / Codex / Claude Code / Cursor 通用，推荐）
+将 `skill/paper-deep-read` 软链接到 `~/.agents/skills/paper-deep-read`，再由各助手目录指向该总仓即可：
 ```bash
-ln -s /你的路径/paper-deep-read-skill/skill/paper-deep-read ~/.gemini/config/skills/paper-deep-read
+mkdir -p ~/.agents/skills
+ln -s /你的路径/paper-deep-read-skill/skill/paper-deep-read ~/.agents/skills/paper-deep-read
+ln -s ~/.agents/skills/paper-deep-read ~/.gemini/config/skills/paper-deep-read
 ```
 
-### 2. 项目级接入（Antigravity / Claude Code / Cursor / Codex）
+### 2. 项目级接入（单工作区生效）
 将 `skill/paper-deep-read` 文件夹放到目标项目的 `.agents/skills/paper-deep-read`（或对应客户端的技能目录）下即可自动发现。
 
 ### 3. 可选：配置个人科研画像
-复制 `skill/paper-deep-read/templates/profile-template.md` 为 `~/.config/paper-deep-read/profile.md`，按你的研究方向、编程/硬件基础、实验室条件与笔记软件填写保存即可。
+复制 `skill/paper-deep-read/templates/profile-template.md` 为 `~/.agents/profiles/paper-deep-read.md`，按你的研究方向、编程/硬件基础、实验室条件与笔记软件填写保存即可。
 
 ---
 
