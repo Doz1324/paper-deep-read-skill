@@ -1,11 +1,11 @@
-"""Validate the Markdown skill, listing, repository and distribution ZIP."""
+"""Validate the Markdown skill, listing, repository (including Git history) and distribution ZIP."""
 
 import argparse
 import codecs
 import io
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import subprocess
@@ -22,8 +22,12 @@ PRICE = re.compile(
     r"|元\s*[/／]\s*[次月年周]|[¥￥]|美元|人民币|RMB|USD|CNY|买断|订阅|支付宝|微信支付|SkillPay|付费技能|收费",
     re.IGNORECASE,
 )
-SCRIPTS = {".py", ".sh", ".js", ".ts", ".exe", ".bat"}
+DISALLOWED_EXTENSIONS = {
+    ".py", ".sh", ".js", ".ts", ".exe", ".bat",
+    ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".bz2", ".xz",
+}
 TABLE = "| 名称 | 一句话 | 在我的实验里 | 易混淆 | 掌握 |\n| --- | --- | --- | --- | --- |"
+LOCAL_HOST_EMAIL = re.compile(r"@[^\s@]+\.(?:local|localhost|lan|home|internal)$|@localhost$", re.IGNORECASE)
 
 
 class Checks:
@@ -55,7 +59,10 @@ def load_blocklist(path, required, allow_missing):
         raise ValueError(f"--blocklist 词表文件不存在或不是普通文件 {path}")
     with path.open(encoding="utf-8-sig") as stream:
         lines = (line.strip() for line in stream)
-        return tuple(line.casefold() for line in lines if line and not line.startswith("#"))
+        words = tuple(line.casefold() for line in lines if line and not line.startswith("#"))
+    if not words:
+        raise ValueError(f"--blocklist 词表不能为空（至少包含 1 个非注释词条） {path}")
+    return words
 
 
 # Only scalar fields and one level of metadata are needed. Never construct YAML objects.
@@ -179,27 +186,63 @@ def inside(path, root):
     return path == root or root in path.parents
 
 
-def tree_errors(source, manifest):
-    for name in manifest["required_files"]:
+def normalized_required_files(manifest):
+    files = []
+    seen = set()
+    for raw in manifest["required_files"]:
+        if not isinstance(raw, str) or not raw or raw.startswith("/") or "\\" in raw:
+            raise ValueError(f"manifest.required_files 路径非法 {raw!r}")
+        parts = PurePosixPath(raw).parts
+        if any(part in {"", ".", ".."} or PureWindowsPath(part).drive for part in parts):
+            raise ValueError(f"manifest.required_files 路径不安全 {raw!r}")
+        rel = "/".join(parts)
+        if rel not in seen:
+            seen.add(rel)
+            files.append(rel)
+    return files
+
+
+def license_errors(content_bytes, root, manifest, label):
+    if manifest.get("license") == "MIT":
+        text = content_bytes.decode("utf-8-sig", errors="replace")
+        if "MIT License" not in text or "Permission is hereby granted" not in text:
+            yield f"{label} 缺少完整 MIT 版权与许可声明"
+    root_license = root / "LICENSE"
+    if root_license.is_file() and content_bytes != root_license.read_bytes():
+        yield f"{label} 与仓库根目录 LICENSE 内容不一致"
+
+
+def tree_errors(root, source, manifest):
+    required = normalized_required_files(manifest)
+    required_set = set(required)
+    if manifest.get("license") == "MIT" and "LICENSE" not in required_set:
+        yield "MIT 开源发布包必须在 manifest.required_files 中包含 LICENSE"
+    for name in required:
         path = source / name
         if not inside(path.resolve(), source) or not path.is_file():
             yield f"缺少包内必需文件 {name}"
+        elif name == "LICENSE":
+            yield from license_errors(path.read_bytes(), root, manifest, "skill/LICENSE")
+
     for directory, dirs, files in os.walk(source, onerror=walk_error):
         for name in sorted(dirs + files):
             path = Path(directory) / name
             relative = path.relative_to(source)
+            rel_posix = relative.as_posix()
             if len(relative.parts) > manifest["max_dir_depth"]:
                 yield f"{relative} 超出目录深度限制"
             if junk(name):
                 yield f"{relative} 是系统垃圾文件或目录"
-            if name in files and path.suffix.lower() in SCRIPTS:
-                yield f"{relative} 是脚本或可执行文件"
+            if name in files and path.suffix.lower() in DISALLOWED_EXTENSIONS:
+                yield f"{relative} 是禁止打包的脚本或压缩附件"
             if not inside(path.resolve(), source):
                 yield f"{relative} 指向技能目录外"
             elif path.is_symlink() and (name in dirs or not path.is_file()):
                 yield f"{relative} 不是可打包的普通文件链接"
             elif name in files and not path.is_file():
                 yield f"{relative} 不是普通文件"
+            elif name in files and rel_posix not in required_set:
+                yield f"{relative} 未在 manifest.required_files 白名单中（防止私密或多余文件混入）"
 
 
 LINK_END = re.compile(r"""(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)""")
@@ -252,34 +295,64 @@ def link_destinations(body):
             brackets = 0
 
 
-def link_errors(body, source):
-    for target in link_destinations(body):
-        url = urlsplit(target)
-        if url.scheme.lower() in {"http", "https", "mailto"} or target.startswith("#"):
+def normalize_relative_link(target):
+    url = urlsplit(target)
+    if url.scheme.lower() in {"http", "https", "mailto"} or target.startswith("#"):
+        return None, None
+    name = unquote(url.path)
+    if url.netloc or PureWindowsPath(name).anchor or name.startswith("/"):
+        return None, f"链接超出技能目录 {target}"
+    parts = []
+    for part in PurePosixPath(name).parts:
+        if part in {"", "."}:
             continue
-        name = unquote(url.path)
-        if url.netloc or PureWindowsPath(name).anchor or not inside((source / name).resolve(), source):
+        if part == "..":
+            if not parts:
+                return None, f"链接超出技能目录 {target}"
+            parts.pop()
+        else:
+            parts.append(part)
+    if not parts:
+        return None, f"链接目标为空 {target}"
+    return "/".join(parts), None
+
+
+def link_errors_fs(body, source):
+    for target in link_destinations(body):
+        rel, err = normalize_relative_link(target)
+        if err:
+            yield err
+            continue
+        if rel is None:
+            continue
+        resolved = (source / rel).resolve()
+        if not inside(resolved, source):
             yield f"链接超出技能目录 {target}"
-        elif not (source / name).is_file():
+        elif not (source / rel).is_file():
             yield f"链接文件不存在 {target}"
 
 
-def validate_skill(root, manifest, checks):
-    directory = root / manifest["source_dir"]
-    source = directory.resolve()
-    checks.report("skill 文件结构", tree_errors(source, manifest))
-    skill_file = source / "SKILL.md"
-    if not inside(skill_file.resolve(), source) or not skill_file.is_file():
-        raise ValueError("缺少包内普通文件 SKILL.md")
-    document = skill_file.read_text(encoding="utf-8-sig")
+def link_errors_set(body, available_files):
+    for target in link_destinations(body):
+        rel, err = normalize_relative_link(target)
+        if err:
+            yield err
+            continue
+        if rel is None:
+            continue
+        if rel not in available_files:
+            yield f"ZIP 内链接文件不存在 {target}"
+
+
+def validate_skill_document(document, expected_dir_name, manifest, checks, prefix, link_checker):
     fields, body = frontmatter(document)
-    checks.report("skill frontmatter 字段及 metadata", (
+    checks.report(f"{prefix} frontmatter 字段及 metadata", (
         f"未知顶层字段 {key}" for key in sorted(fields.keys() - FIELDS)
     ))
     name = fields.get("name", "")
     valid_name = (1 <= len(name) <= 64 and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
-                  and name == directory.name == manifest["skill_name"])
-    checks.report("skill name", [] if valid_name else ["格式非法或与目录名、manifest 不一致"])
+                  and name == expected_dir_name == manifest["skill_name"])
+    checks.report(f"{prefix} name", [] if valid_name else ["格式非法或与目录名、manifest 不一致"])
     description = fields.get("description", "")
     errors = []
     if not description.strip() or len(description) > 1024:
@@ -288,9 +361,27 @@ def validate_skill(root, manifest, checks):
         hit = pattern.search(description)
         if hit:
             errors.append(f"description 包含禁词 {hit[0]!r}")
-    checks.report("skill description", errors)
-    checks.report("skill 相对链接", link_errors(body, source))
-    checks.report("skill 新概念表格", [] if f"\n{TABLE}\n" in f"\n{body}\n" else ["表头或分隔行缺失"])
+    checks.report(f"{prefix} description", errors)
+    checks.report(f"{prefix} 相对链接", link_checker(body))
+    checks.report(f"{prefix} 新概念表格", [] if f"\n{TABLE}\n" in f"\n{body}\n" else ["表头或分隔行缺失"])
+
+
+def validate_skill(root, manifest, checks):
+    directory = root / manifest["source_dir"]
+    source = directory.resolve()
+    checks.report("skill 文件结构", tree_errors(root, source, manifest))
+    skill_file = source / "SKILL.md"
+    if not inside(skill_file.resolve(), source) or not skill_file.is_file():
+        raise ValueError("缺少包内普通文件 SKILL.md")
+    document = skill_file.read_text(encoding="utf-8-sig")
+    validate_skill_document(
+        document,
+        directory.name,
+        manifest,
+        checks,
+        "skill",
+        lambda body: link_errors_fs(body, source),
+    )
 
 
 def validate_listing(root, manifest, checks):
@@ -302,6 +393,8 @@ def validate_listing(root, manifest, checks):
 
 
 def privacy_errors(stream, label, words):
+    if not words:
+        return
     prefix = stream.read(4)
     stream.seek(0)
     encoding = "utf-8-sig"
@@ -316,16 +409,23 @@ def privacy_errors(stream, label, words):
                 yield f"{label}:{number} 命中隐私词表"
 
 
+def git_root(root):
+    if not (root / ".git").exists():
+        return None
+    top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True)
+    if top.returncode == 0 and Path(os.fsdecode(top.stdout.rstrip(b"\n"))).resolve() == root.resolve():
+        return ["git", "-C", str(root)]
+    return None
+
+
 def repo_files(root):
-    git = ["git", "-C", str(root)]
-    if (root / ".git").exists():
-        top = subprocess.run(git + ["rev-parse", "--show-toplevel"], capture_output=True)
-        if top.returncode == 0 and Path(os.fsdecode(top.stdout.rstrip(b"\n"))).resolve() == root:
-            result = subprocess.run(git + ["ls-files", "-z"], capture_output=True, check=True)
-            for name in result.stdout.split(b"\0"):
-                if name:
-                    yield root / os.fsdecode(name)
-            return
+    git = git_root(root)
+    if git is not None:
+        result = subprocess.run(git + ["ls-files", "-z"], capture_output=True, check=True)
+        for name in result.stdout.split(b"\0"):
+            if name:
+                yield root / os.fsdecode(name)
+        return
     for directory, dirs, files in os.walk(root, onerror=walk_error):
         dirs[:] = sorted(name for name in dirs if name != ".git" and Path(directory, name) != root / "dist")
         for name in sorted(files):
@@ -333,12 +433,53 @@ def repo_files(root):
                 yield Path(directory) / name
 
 
-def skill_files(source):
-    for directory, dirs, files in os.walk(source, onerror=walk_error):
-        dirs[:] = [name for name in dirs if not junk(name)]
-        for name in files:
-            if not junk(name):
-                yield Path(directory) / name
+def git_history_errors(root, words):
+    git = git_root(root)
+    if git is None:
+        return
+    has_head = subprocess.run(git + ["rev-parse", "--verify", "HEAD"], capture_output=True)
+    if has_head.returncode != 0:
+        return
+    meta = subprocess.run(
+        git + ["log", "HEAD", "--format=%h%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%x1f%b%x1e"],
+        capture_output=True,
+        check=True,
+    )
+    for record in meta.stdout.decode("utf-8", errors="replace").split("\x1e"):
+        record = record.strip("\n")
+        if not record:
+            continue
+        parts = record.split("\x1f")
+        if len(parts) < 7:
+            continue
+        sha, an, ae, cn, ce, subj, body = parts[:7]
+        for role, email in (("作者邮箱", ae), ("提交者邮箱", ce)):
+            if LOCAL_HOST_EMAIL.search(email):
+                yield f"Git 提交 {sha} {role}包含本机主机名 ({email})"
+        if words:
+            combined = "\n".join((an, ae, cn, ce, subj, body)).casefold()
+            if any(word in combined for word in words):
+                yield f"Git 提交 {sha} 元数据或提交说明命中隐私词表"
+    if words:
+        patch = subprocess.run(
+            git + ["log", "HEAD", "--format=COMMIT:%h", "--patch", "--no-color"],
+            capture_output=True,
+            check=True,
+        )
+        current_commit = "HEAD"
+        for line in patch.stdout.decode("utf-8", errors="replace").splitlines():
+            if line.startswith("COMMIT:"):
+                current_commit = line.split(":", 1)[1]
+                continue
+            folded = line.casefold()
+            if any(word in folded for word in words):
+                yield f"Git 历史提交 {current_commit} 正文命中隐私词表"
+                break
+
+
+def required_source_paths(source, manifest):
+    for rel in normalized_required_files(manifest):
+        yield source / rel
 
 
 def scan_files(root, paths, words):
@@ -353,8 +494,8 @@ def scan_files(root, paths, words):
 
 def zip_structure_errors(entries, manifest):
     skill_name = manifest["skill_name"]
-    if not any(info.orig_filename == f"{skill_name}/SKILL.md" for info in entries):
-        yield f"ZIP 缺少 {skill_name}/SKILL.md"
+    expected = {f"{skill_name}/{rel}" for rel in normalized_required_files(manifest)}
+    seen_files = set()
     for info in entries:
         name = info.orig_filename
         parts = (name[:-1] if name.endswith("/") else name).split("/")
@@ -369,11 +510,24 @@ def zip_structure_errors(entries, manifest):
             yield f"ZIP 包含系统垃圾 {name!r}"
         if stat.S_ISLNK(info.external_attr >> 16):
             yield f"ZIP 包含符号链接 {name!r}"
-        if info.is_dir() and info.file_size:
-            yield f"ZIP 目录条目含有文件正文 {name!r}"
+        if info.is_dir():
+            if info.file_size:
+                yield f"ZIP 目录条目含有文件正文 {name!r}"
+            continue
+        if Path(name).suffix.lower() in DISALLOWED_EXTENSIONS:
+            yield f"ZIP 包含禁止的脚本或压缩附件 {name!r}"
+        if name in seen_files:
+            yield f"ZIP 包含重复条目 {name!r}"
+        seen_files.add(name)
+        if name not in expected:
+            yield f"ZIP 包含白名单外多余文件 {name!r}"
+    for missing in sorted(expected - seen_files):
+        yield f"ZIP 缺少必需文件 {missing}"
 
 
 def zip_privacy_errors(archive, words):
+    if not words:
+        return
     for info in archive.infolist():
         name = info.orig_filename
         if any(word in name.casefold() for word in words):
@@ -383,7 +537,7 @@ def zip_privacy_errors(archive, words):
                 yield from privacy_errors(stream, name, words)
 
 
-def validate_zip(path, manifest, checks, words):
+def validate_zip(root, path, manifest, checks, words):
     if not path.is_file():
         checks.report("zip 文件", [f"ZIP 文件不存在 {path}"])
         return
@@ -391,8 +545,29 @@ def validate_zip(path, manifest, checks, words):
         checks.report("zip 体积", ["ZIP 体积超出 max_zip_bytes"])
         return
     checks.report("zip 体积")
+    skill_name = manifest["skill_name"]
     with zipfile.ZipFile(path) as archive:
-        checks.report("zip 目录结构", zip_structure_errors(archive.infolist(), manifest))
+        entries = archive.infolist()
+        checks.report("zip 目录结构与白名单", zip_structure_errors(entries, manifest))
+        available = {
+            info.orig_filename[len(skill_name) + 1:]
+            for info in entries
+            if not info.is_dir() and info.orig_filename.startswith(f"{skill_name}/")
+        }
+        skill_entry = f"{skill_name}/SKILL.md"
+        if skill_entry in archive.namelist():
+            skill_doc = archive.read(skill_entry).decode("utf-8-sig")
+            validate_skill_document(
+                skill_doc,
+                skill_name,
+                manifest,
+                checks,
+                "zip SKILL.md",
+                lambda body: link_errors_set(body, available),
+            )
+        license_entry = f"{skill_name}/LICENSE"
+        if license_entry in archive.namelist():
+            checks.report("zip LICENSE 声明", license_errors(archive.read(license_entry), root, manifest, license_entry))
         checks.report(f"zip 条目名及解压正文隐私扫描（{len(words)} 个词）", zip_privacy_errors(archive, words))
 
 
@@ -401,14 +576,15 @@ def validate(target, root, manifest, checks, words, zip_path=None):
         validate_skill(root, manifest, checks)
         if words:
             source = (root / manifest["source_dir"]).resolve()
-            checks.report("skill 正文隐私扫描", scan_files(source, skill_files(source), words))
+            checks.report("skill 正文隐私扫描", scan_files(source, required_source_paths(source, manifest), words))
     elif target == "listing":
         validate_listing(root, manifest, checks)
     elif target == "repo":
         checks.report(f"repo 正文隐私扫描（{len(words)} 个词）", scan_files(root, repo_files(root), words))
+        checks.report("repo Git 提交历史及元数据", git_history_errors(root, words))
     elif target == "zip":
         path = zip_path if zip_path is not None else root / manifest["output_zip"]
-        validate_zip(path, manifest, checks, words)
+        validate_zip(root, path, manifest, checks, words)
 
 
 INPUT_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, zlib.error, zipfile.BadZipFile,

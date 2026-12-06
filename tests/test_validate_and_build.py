@@ -14,6 +14,7 @@ BUILDER = ROOT / "tools" / "build_package.py"
 MANIFEST = ROOT / "packaging" / "manifest.json"
 TOKEN = "SECRET_LAB_" + "TOKEN_XYZ"
 TABLE = "| 名称 | 一句话 | 在我的实验里 | 易混淆 | 掌握 |\n| --- | --- | --- | --- | --- |"
+MIT_TEXT = "MIT License\n\nCopyright (c) 2026 test\n\nPermission is hereby granted, free of charge.\n"
 
 
 class TestRepoBootstrap(unittest.TestCase):
@@ -21,6 +22,7 @@ class TestRepoBootstrap(unittest.TestCase):
         self.assertTrue(MANIFEST.is_file())
         data = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(data["skill_name"], "paper-deep-read")
+        self.assertIn("LICENSE", data["required_files"])
 
 
 class TestValidateAndBuild(unittest.TestCase):
@@ -31,11 +33,13 @@ class TestValidateAndBuild(unittest.TestCase):
         self.root = self.temp / "repo"
         self.manifest = self.root / "packaging" / "manifest.json"
         self.config = json.loads(MANIFEST.read_text(encoding="utf-8"))
-        self.config["required_files"] = ["SKILL.md", "references/note.md"]
+        self.config["required_files"] = ["LICENSE", "SKILL.md", "references/note.md"]
         self.manifest.parent.mkdir(parents=True)
         self.save_manifest()
+        (self.root / "LICENSE").write_text(MIT_TEXT, encoding="utf-8")
         self.source = self.root / self.config["source_dir"]
         (self.source / "references").mkdir(parents=True)
+        (self.source / "LICENSE").write_text(MIT_TEXT, encoding="utf-8")
         self.note = self.source / "references" / "note.md"
         self.note.write_text("示例资料\n", encoding="utf-8")
         self.skill = self.source / "SKILL.md"
@@ -67,13 +71,20 @@ class TestValidateAndBuild(unittest.TestCase):
     def validate(self, target, *args, **kwargs):
         return self.cli(VALIDATOR, "--target", target, *args, **kwargs)
 
-    def make_zip(self, extra=(), include_skill=True):
+    def make_zip(self, extra=(), include_defaults=True):
         self.output.parent.mkdir(exist_ok=True)
         with zipfile.ZipFile(self.output, "w", zipfile.ZIP_DEFLATED) as archive:
-            if include_skill:
+            if include_defaults:
+                archive.writestr("paper-deep-read/LICENSE", (self.source / "LICENSE").read_bytes())
                 archive.writestr("paper-deep-read/SKILL.md", self.skill.read_bytes())
+                archive.writestr("paper-deep-read/references/note.md", self.note.read_bytes())
             for name, data in extra:
                 archive.writestr(name, data)
+
+    def init_git_repo(self, user_name="Test Author", user_email="author@example.com"):
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "--local", "user.name", user_name], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "--local", "user.email", user_email], check=True)
 
     def test_real_skill_and_listing(self):
         for target in ("skill", "listing"):
@@ -84,22 +95,22 @@ class TestValidateAndBuild(unittest.TestCase):
         config = json.loads(MANIFEST.read_text(encoding="utf-8"))
         source = ROOT / config["source_dir"]
         output = self.temp / "out" / "package.zip"
-        # The temporary word list also lives under ROOT in a checkout without a Git index.
-        self.words.write_text("", encoding="utf-8")
-        args = ("--output", output, "--blocklist", self.words)
+        words = self.temp / "real-blocklist.txt"
+        sentinel = "UNMATCHED_TEST_" + "GUARD_8848"
+        words.write_text(f"{sentinel}\n", encoding="utf-8")
+        args = ("--output", output, "--blocklist", words)
         self.cli(BUILDER, *args, manifest=MANIFEST)
         first = output.read_bytes()
         with zipfile.ZipFile(output) as archive:
-            files = sorted(path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file())
-            self.assertTrue(set(config["required_files"]).issubset(files))
-            self.assertEqual(archive.namelist(), [f"{config['skill_name']}/{name}" for name in files])
-            for name in files:
+            expected = sorted(config["required_files"])
+            self.assertEqual(archive.namelist(), [f"{config['skill_name']}/{name}" for name in expected])
+            for name in expected:
                 self.assertEqual(archive.read(f"{config['skill_name']}/{name}"), (source / name).read_bytes())
             self.assertEqual(len({item.date_time for item in archive.infolist()}), 1)
         self.assertLessEqual(len(first), config["max_zip_bytes"])
         self.cli(BUILDER, *args, manifest=MANIFEST)
         self.assertEqual(output.read_bytes(), first)
-        self.validate("all", "--zip", output, "--blocklist", self.words, manifest=MANIFEST)
+        self.validate("all", "--zip", output, "--blocklist", words, manifest=MANIFEST)
 
     def test_build_default_path_and_ignores_source_timestamps(self):
         self.cli(BUILDER, "--allow-no-blocklist")
@@ -109,7 +120,7 @@ class TestValidateAndBuild(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), first)
         self.cli(VALIDATOR, "--allow-no-blocklist")
 
-    def test_required_blocklist(self):
+    def test_required_and_non_empty_blocklist(self):
         self.make_zip()
         for target in ("repo", "zip", "all"):
             with self.subTest(target=target):
@@ -118,8 +129,12 @@ class TestValidateAndBuild(unittest.TestCase):
         self.cli(BUILDER, error="--blocklist")
         self.assertFalse(self.output.exists())
         self.validate("repo", "--allow-no-blocklist", "--blocklist", self.temp / "missing", error="missing")
+        empty_words = self.temp / "empty-blocklist.txt"
+        empty_words.write_text("# only comments\n\n   \n", encoding="utf-8")
+        self.validate("repo", "--blocklist", empty_words, error="不能为空")
+        self.cli(BUILDER, "--blocklist", empty_words, error="不能为空")
 
-    def test_required_files_and_depth(self):
+    def test_required_files_whitelist_depth_and_license(self):
         deep = self.note.parent / "sub" / "deep.md"
         deep.parent.mkdir()
         deep.touch()
@@ -129,10 +144,28 @@ class TestValidateAndBuild(unittest.TestCase):
         self.cli(BUILDER, "--allow-no-blocklist", error="references/sub/deep.md")
         self.assertFalse(self.output.exists())
 
+    def test_private_attachment_or_unlisted_file_rejected(self):
+        nested = self.source / "notes.zip"
+        with zipfile.ZipFile(nested, "w") as zf:
+            zf.writestr("secret.txt", TOKEN)
+        self.validate("skill", error="notes.zip")
+        self.cli(BUILDER, "--blocklist", self.words, error="notes.zip")
+        self.assertFalse(self.output.exists())
+        nested.unlink()
+
+        extra_md = self.source / "unlisted.md"
+        extra_md.write_text("extra\n", encoding="utf-8")
+        self.validate("skill", error="白名单")
+
+    def test_license_missing_or_mismatch_rejected(self):
+        (self.source / "LICENSE").write_text("Different license text\n", encoding="utf-8")
+        self.validate("skill", error="MIT")
+        (self.source / "LICENSE").unlink()
+        self.validate("skill", error="缺少包内必需文件 LICENSE")
+
     def test_name_and_frontmatter_keys(self):
         for name in ("UPPER", "double--hyphen", "-leading", "x" * 65, "123"):
             with self.subTest(name=name):
-                # Give the manifest and directory the same name to isolate the format check.
                 self.source = self.source.rename(self.source.with_name(name))
                 self.skill = self.source / "SKILL.md"
                 self.config.update(skill_name=name, source_dir=f"skill/{name}")
@@ -164,7 +197,7 @@ class TestValidateAndBuild(unittest.TestCase):
         self.set_skill(desc=r'"\u6536\u8D39"')
         self.validate("skill", error="收费")
         self.set_skill(desc=">-\n  " + "文" * 512 + "\n  " + "文" * 511)
-        self.validate("skill")  # 1024 including the folded space, with the last newline stripped.
+        self.validate("skill")
         self.set_skill(desc="|\n  " + "文" * 1024)
         self.validate("skill", error="1024")
 
@@ -196,6 +229,8 @@ class TestValidateAndBuild(unittest.TestCase):
     def test_relative_links(self):
         special = self.note.with_name("note (2).md")
         special.touch()
+        self.config["required_files"].append("references/note (2).md")
+        self.save_manifest()
         self.set_skill(body=TABLE + '\n[x](references/note.md#part "标题") [y](<./references/note (2).md>)'
                        '\n[x](references/note%20(2).md) [z](#part) [web](https://example.invalid)'
                        '\n[email](mailto:unit@example.invalid) `[示例](missing.md)`')
@@ -211,7 +246,7 @@ class TestValidateAndBuild(unittest.TestCase):
 
     def test_system_files_and_scripts(self):
         for name in (".DS_Store", "._note.md", "__MACOSX", "run.py", "run.sh", "run.JS", "run.ts",
-                     "run.exe", "run.bat"):
+                     "run.exe", "run.bat", "bundle.zip"):
             with self.subTest(name=name):
                 path = self.note.parent / name
                 path.touch()
@@ -244,30 +279,74 @@ class TestValidateAndBuild(unittest.TestCase):
         self.cli(BUILDER, "--blocklist", self.words, error="notes.md:2")
         self.assertFalse(self.output.exists())
 
-    def test_repo_scan_uses_git_index(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+    def test_repo_scan_checks_git_index_metadata_and_history(self):
+        self.init_git_repo(user_name="Clean User", user_email="dev@my-mac.local")
         path = self.root / "note space.md"
-        path.write_text("clean\n" + TOKEN, encoding="utf-8")
-        self.validate("repo", "--blocklist", self.words)
+        path.write_text("clean\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.root), "add", "--", path.name], check=True)
-        self.validate("repo", "--blocklist", self.words, error="note space.md:2")
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "init"], check=True)
+        # Local hostname email in commit history must be rejected even with clean files.
+        self.validate("repo", "--blocklist", self.words, error="本机主机名")
+
+    def test_repo_scan_rejects_deleted_secret_in_git_history(self):
+        self.init_git_repo()
+        path = self.root / "history.md"
+        path.write_text(f"secret {TOKEN}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", path.name], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "add secret"], check=True)
+        path.write_text("now clean\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", path.name], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "remove secret"], check=True)
+        self.validate("repo", "--blocklist", self.words, error="Git 历史提交")
 
     def test_zip_reads_decompressed_body(self):
         name = "paper-deep-read/references/note.md"
-        self.make_zip([(name, f"示例资料\n正常文件名\n正文含有 {TOKEN}。\n")])
+        self.make_zip([
+            ("paper-deep-read/LICENSE", MIT_TEXT.encode("utf-8")),
+            ("paper-deep-read/SKILL.md", self.skill.read_bytes()),
+            (name, f"示例资料\n正常文件名\n正文含有 {TOKEN}。\n".encode("utf-8")),
+        ], include_defaults=False)
         self.validate("zip", "--allow-no-blocklist")
         self.validate("zip", "--blocklist", self.words, error=f"{name}:3")
+
+    def test_zip_rejects_broken_entry_or_missing_required_files(self):
+        # ZIP containing only an unloadable SKILL.md without frontmatter must fail both zip and all.
+        self.make_zip([("paper-deep-read/SKILL.md", b"# Broken without frontmatter\n")], include_defaults=False)
+        self.validate("zip", "--blocklist", self.words, error="缺少必需文件")
+        self.validate("all", "--blocklist", self.words, error="缺少 frontmatter")
+
+        # ZIP with all required files but invalid SKILL.md content inside ZIP must also fail.
+        self.make_zip([
+            ("paper-deep-read/LICENSE", MIT_TEXT.encode("utf-8")),
+            ("paper-deep-read/SKILL.md", b"---\nname: paper-deep-read\ndescription: 9.9\xe5\x85\x83\n---\n" + TABLE.encode("utf-8")),
+            ("paper-deep-read/references/note.md", b"ok\n"),
+        ], include_defaults=False)
+        self.validate("zip", "--blocklist", self.words, error="description 包含禁词")
 
     def test_zip_paths_root_depth_and_junk(self):
         prefix = "paper-deep-read/"
         for name in ("/absolute.md", "../note.md", r"C:\note.md", prefix + "../../note.md",
                      prefix + r"..\note.md", "other/note.md", prefix + "a/b/c.md",
-                     prefix + ".DS_Store", prefix + "__MACOSX/note.md", prefix + "references/._x"):
+                     prefix + ".DS_Store", prefix + "__MACOSX/note.md", prefix + "references/._x",
+                     prefix + "notes.zip"):
             with self.subTest(name=name):
-                self.make_zip([(name, "clean")])
+                self.make_zip([(name, b"clean")])
                 self.validate("zip", "--blocklist", self.words, error=repr(name))
-        self.make_zip([(prefix, ""), (prefix + "SKILL.md/", "")], include_skill=False)
-        self.validate("zip", "--blocklist", self.words, error="缺少")
+        self.make_zip([(prefix, b""), (prefix + "SKILL.md/", b"")], include_defaults=False)
+        self.validate("zip", "--blocklist", self.words, error="缺少必需文件")
+
+    def test_builder_refuses_to_overwrite_unrelated_or_tracked_files(self):
+        readme = self.root / "README.md"
+        readme.write_text("# Original README\n", encoding="utf-8")
+        self.cli(BUILDER, "--allow-no-blocklist", "--output", readme, error="必须以 .zip 结尾")
+        self.assertEqual(readme.read_text(encoding="utf-8"), "# Original README\n")
+
+        self.init_git_repo()
+        tracked_zip = self.root / "tracked.zip"
+        tracked_zip.write_bytes(b"original tracked zip")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", "tracked.zip"], check=True)
+        self.cli(BUILDER, "--allow-no-blocklist", "--output", tracked_zip, error="已跟踪文件")
+        self.assertEqual(tracked_zip.read_bytes(), b"original tracked zip")
 
     def test_zip_missing_corrupt_oversized_and_failed_build_cleanup(self):
         self.validate("zip", "--allow-no-blocklist", error="不存在")

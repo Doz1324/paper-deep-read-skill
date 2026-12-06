@@ -8,10 +8,11 @@
   "max_zip_bytes": 3145728,
   "max_dir_depth": 2,
   "required_files": [
+    "LICENSE",
     "SKILL.md",
+    "examples/walkthrough-demo.md",
     "references/domain-checklist.md",
-    "templates/profile-template.md",
-    "examples/walkthrough-demo.md"
+    "templates/profile-template.md"
   ],
   "listing_doc": "docs/skillpay-listing.md"
 }

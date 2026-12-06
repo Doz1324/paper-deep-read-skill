@@ -21,7 +21,7 @@
 
 - **触发示例（examples）**：
   1. `开始新论文：请帮我按三遍法做这篇论文的阶段一鸟瞰与取舍`
-  2. `进入阶段二，先讲引言和图1的物理与电学链路`
+  2. `进入阶段二，先讲图1的物理与电学链路`
   3. `进入阶段三，帮我拆解这篇传感论文的实验复现步骤和漂移排查方法`
 
 - **建议交付与定价模式**：
@@ -31,8 +31,9 @@
 
 ## 二、上架前核对清单
 
-- [ ] ZIP 压缩包由 `python3 tools/build_package.py --blocklist <词表路径>` 生成，并通过 `validate_skill.py --target all`。
-- [ ] 解压后第一层目录直接为 `paper-deep-read/`，根目录包含 `SKILL.md`，目录深度不超过 2 层，体积不超过 3 MB，无 `.DS_Store` 或 `__MACOSX`。
+- [ ] ZIP 压缩包由 `python3 tools/build_package.py --blocklist /path/to/privacy-blocklist.txt` 生成，并通过 `python3 tools/validate_skill.py --target all --blocklist /path/to/privacy-blocklist.txt`。
+- [ ] 解压后第一层目录直接为 `paper-deep-read/`，包含完整 `SKILL.md` 与 `LICENSE` 声明，目录深度不超过 2 层，体积不超过 3 MB，无 `.DS_Store` 或 `__MACOSX`。
+- [ ] 公开 Git 分支的提交历史及作者／提交者邮箱已脱敏，不含本机用户名或 `.local` 主机名。
 - [ ] `SKILL.md` 的 `description` 不含价格、支付渠道及任何营销词汇。
 - [ ] 上架展示名与详情文案不含违禁营销或极限词（如“第一”“最好”“最强”“最优”“免费”“促销”“全网首发”等）。
 - [ ] 仓库及 ZIP 解压后所有文本正文经过隐私词表扫描，确认零个人身份、院校、导师或课题组信息泄露。
