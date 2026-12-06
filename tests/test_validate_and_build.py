@@ -297,7 +297,28 @@ class TestValidateAndBuild(unittest.TestCase):
         path.write_text("now clean\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.root), "add", "--", path.name], check=True)
         subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "remove secret"], check=True)
-        self.validate("repo", "--blocklist", self.words, error="Git 历史提交")
+        self.validate("repo", "--blocklist", self.words, error="Git 历史对象")
+
+    def test_repo_scan_catches_utf8_chinese_path_and_deleted_utf16_blob(self):
+        self.init_git_repo()
+        cn_name = "绝密" + "档案.md"
+        cn_file = self.root / cn_name
+        cn_file.write_text("clean content\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", cn_name], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "add chinese path"], check=True)
+        cn_words = self.temp / "cn-blocklist.txt"
+        cn_words.write_text(f"{cn_name}\n", encoding="utf-8")
+        self.validate("repo", "--blocklist", cn_words, error="文件路径命中隐私词表")
+
+        # Also verify deleted UTF-16 file in git history is caught via raw blob inspection.
+        utf16_file = self.root / "utf16-note.txt"
+        utf16_file.write_bytes(f"clean header\n{TOKEN}\n".encode("utf-16"))
+        subprocess.run(["git", "-C", str(self.root), "add", "--", utf16_file.name], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "add utf16 secret"], check=True)
+        utf16_file.unlink()
+        subprocess.run(["git", "-C", str(self.root), "rm", "-q", "--", utf16_file.name], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "delete utf16 secret"], check=True)
+        self.validate("repo", "--blocklist", self.words, error="Git 历史对象")
 
     def test_zip_reads_decompressed_body(self):
         name = "paper-deep-read/references/note.md"
@@ -335,11 +356,35 @@ class TestValidateAndBuild(unittest.TestCase):
         self.make_zip([(prefix, b""), (prefix + "SKILL.md/", b"")], include_defaults=False)
         self.validate("zip", "--blocklist", self.words, error="缺少必需文件")
 
+    def test_zip_rejects_dir_file_path_collision(self):
+        self.make_zip([
+            ("paper-deep-read/SKILL.md/", b""),
+            ("paper-deep-read/LICENSE", MIT_TEXT.encode("utf-8")),
+            ("paper-deep-read/SKILL.md", self.skill.read_bytes()),
+            ("paper-deep-read/references/note.md", self.note.read_bytes()),
+        ], include_defaults=False)
+        self.validate("zip", "--blocklist", self.words, error="目录与文件路径冲突")
+        self.validate("all", "--blocklist", self.words, error="目录与文件路径冲突")
+
+    def test_crlf_skill_builds_and_validates(self):
+        crlf_doc = self.skill.read_text(encoding="utf-8").replace("\n", "\r\n")
+        self.skill.write_bytes(crlf_doc.encode("utf-8"))
+        self.cli(BUILDER, "--blocklist", self.words)
+        self.validate("all", "--blocklist", self.words)
+
     def test_builder_refuses_to_overwrite_unrelated_or_tracked_files(self):
         readme = self.root / "README.md"
         readme.write_text("# Original README\n", encoding="utf-8")
         self.cli(BUILDER, "--allow-no-blocklist", "--output", readme, error="必须以 .zip 结尾")
         self.assertEqual(readme.read_text(encoding="utf-8"), "# Original README\n")
+
+        backup_zip = self.root / "dist" / "manual-backup.zip"
+        backup_zip.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(backup_zip, "w") as zf:
+            zf.writestr("backup/important.txt", "do not lose")
+        backup_bytes = backup_zip.read_bytes()
+        self.cli(BUILDER, "--allow-no-blocklist", "--output", backup_zip, error="拒绝覆盖无关文件")
+        self.assertEqual(backup_zip.read_bytes(), backup_bytes)
 
         self.init_git_repo()
         tracked_zip = self.root / "tracked.zip"
@@ -353,10 +398,16 @@ class TestValidateAndBuild(unittest.TestCase):
         self.output.parent.mkdir()
         self.output.write_bytes(b"broken ZIP")
         self.validate("zip", "--allow-no-blocklist", error="FAIL zip")
+        self.cli(BUILDER, "--allow-no-blocklist", error="拒绝覆盖无关文件")
+        self.assertEqual(self.output.read_bytes(), b"broken ZIP")
+
+        self.output.unlink()
+        self.cli(BUILDER, "--allow-no-blocklist")
+        valid_bytes = self.output.read_bytes()
         self.config["max_zip_bytes"] = 1
         self.save_manifest()
         self.cli(BUILDER, "--blocklist", self.words, error="max_zip_bytes")
-        self.assertEqual(self.output.read_bytes(), b"broken ZIP")
+        self.assertEqual(self.output.read_bytes(), valid_bytes)
         self.assertEqual(list(self.output.parent.iterdir()), [self.output])
         self.output.unlink()
         self.cli(BUILDER, "--blocklist", self.words, error="max_zip_bytes")

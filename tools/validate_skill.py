@@ -345,6 +345,7 @@ def link_errors_set(body, available_files):
 
 
 def validate_skill_document(document, expected_dir_name, manifest, checks, prefix, link_checker):
+    document = document.replace("\r\n", "\n").replace("\r", "\n")
     fields, body = frontmatter(document)
     checks.report(f"{prefix} frontmatter 字段及 metadata", (
         f"未知顶层字段 {key}" for key in sorted(fields.keys() - FIELDS)
@@ -461,20 +462,43 @@ def git_history_errors(root, words):
             if any(word in combined for word in words):
                 yield f"Git 提交 {sha} 元数据或提交说明命中隐私词表"
     if words:
-        patch = subprocess.run(
-            git + ["log", "HEAD", "--format=COMMIT:%h", "--patch", "--no-color"],
+        objects = subprocess.run(
+            git + ["rev-list", "--objects", "HEAD"],
             capture_output=True,
             check=True,
         )
-        current_commit = "HEAD"
-        for line in patch.stdout.decode("utf-8", errors="replace").splitlines():
-            if line.startswith("COMMIT:"):
-                current_commit = line.split(":", 1)[1]
+        oid_to_path = {}
+        for raw_line in objects.stdout.splitlines():
+            if not raw_line:
                 continue
-            folded = line.casefold()
-            if any(word in folded for word in words):
-                yield f"Git 历史提交 {current_commit} 正文命中隐私词表"
-                break
+            parts = raw_line.split(b" ", 1)
+            oid = parts[0].decode("ascii", errors="replace")
+            path_str = parts[1].decode("utf-8", errors="replace") if len(parts) > 1 else ""
+            if path_str:
+                oid_to_path.setdefault(oid, path_str)
+                if any(word in path_str.casefold() for word in words):
+                    yield f"Git 历史路径 {path_str} 命中隐私词表"
+        if oid_to_path:
+            query = "".join(f"{oid}\n" for oid in oid_to_path).encode("ascii")
+            types = subprocess.run(
+                git + ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                input=query,
+                capture_output=True,
+                check=True,
+            )
+            for line in types.stdout.decode("ascii", errors="replace").splitlines():
+                tokens = line.split(" ", 1)
+                if len(tokens) == 2 and tokens[1] == "blob":
+                    oid = tokens[0]
+                    label = f"Git 历史对象 {oid[:7]}({oid_to_path[oid]})"
+                    blob = subprocess.run(
+                        git + ["cat-file", "blob", oid],
+                        capture_output=True,
+                        check=True,
+                    )
+                    for hit in privacy_errors(io.BytesIO(blob.stdout), label, words):
+                        yield hit
+                        break
 
 
 def required_source_paths(source, manifest):
@@ -485,6 +509,9 @@ def required_source_paths(source, manifest):
 def scan_files(root, paths, words):
     for path in paths:
         label = path.relative_to(root)
+        label_posix = label.as_posix()
+        if words and any(word in label_posix.casefold() for word in words):
+            yield f"{label_posix} 文件路径命中隐私词表"
         if not inside(path.resolve(), root) or not path.is_file():
             yield f"{label} 无法作为仓库内普通文件扫描"
             continue
@@ -496,6 +523,7 @@ def zip_structure_errors(entries, manifest):
     skill_name = manifest["skill_name"]
     expected = {f"{skill_name}/{rel}" for rel in normalized_required_files(manifest)}
     seen_files = set()
+    seen_dirs = set()
     for info in entries:
         name = info.orig_filename
         parts = (name[:-1] if name.endswith("/") else name).split("/")
@@ -513,6 +541,7 @@ def zip_structure_errors(entries, manifest):
         if info.is_dir():
             if info.file_size:
                 yield f"ZIP 目录条目含有文件正文 {name!r}"
+            seen_dirs.add("/".join(parts))
             continue
         if Path(name).suffix.lower() in DISALLOWED_EXTENSIONS:
             yield f"ZIP 包含禁止的脚本或压缩附件 {name!r}"
@@ -521,6 +550,13 @@ def zip_structure_errors(entries, manifest):
         seen_files.add(name)
         if name not in expected:
             yield f"ZIP 包含白名单外多余文件 {name!r}"
+    implied_dirs = set()
+    for file_path in seen_files:
+        file_parts = file_path.split("/")
+        for depth in range(1, len(file_parts)):
+            implied_dirs.add("/".join(file_parts[:depth]))
+    for conflict in sorted(seen_files & (seen_dirs | implied_dirs)):
+        yield f"ZIP 目录与文件路径冲突 {conflict!r}"
     for missing in sorted(expected - seen_files):
         yield f"ZIP 缺少必需文件 {missing}"
 

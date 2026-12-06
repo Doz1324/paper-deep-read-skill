@@ -8,7 +8,20 @@ import zipfile
 import validate_skill as validator
 
 
-def ensure_safe_output_path(output, root, source):
+def is_existing_skill_package(output, skill_name):
+    try:
+        with zipfile.ZipFile(output) as archive:
+            entries = archive.infolist()
+    except (OSError, zipfile.BadZipFile):
+        return False
+    files = [info.orig_filename for info in entries if not info.is_dir()]
+    if not files:
+        return False
+    prefix = f"{skill_name}/"
+    return all(name.startswith(prefix) for name in files) and f"{prefix}SKILL.md" in files
+
+
+def ensure_safe_output_path(output, root, source, manifest):
     resolved_output = output.resolve()
     if output.suffix.lower() != ".zip":
         raise ValueError(f"构建输出路径必须以 .zip 结尾，拒绝写入 {output}")
@@ -22,6 +35,8 @@ def ensure_safe_output_path(output, root, source):
         tracked = subprocess.run(git + ["ls-files", "--error-unmatch", "--", rel], capture_output=True)
         if tracked.returncode == 0:
             raise ValueError(f"构建输出路径指向 Git 已跟踪文件，拒绝覆盖 {rel}")
+    if output.exists() and not is_existing_skill_package(output, manifest["skill_name"]):
+        raise ValueError(f"目标 ZIP 不是本技能已有交付包，拒绝覆盖无关文件 {output}")
 
 
 def write_zip(path, source, manifest):
@@ -48,7 +63,7 @@ def main():
         root, manifest = validator.load_manifest(args.manifest)
         source = (root / manifest["source_dir"]).resolve()
         output = args.output if args.output is not None else root / manifest["output_zip"]
-        ensure_safe_output_path(output, root, source)
+        ensure_safe_output_path(output, root, source, manifest)
 
         validator.validate("skill", root, manifest, checks, words)
         validator.validate("listing", root, manifest, checks, words)
